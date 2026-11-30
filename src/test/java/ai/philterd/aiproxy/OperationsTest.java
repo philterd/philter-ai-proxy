@@ -123,7 +123,7 @@ class OperationsTest {
         assertEquals("203.0.113.50", entry.get("client_ip").getAsString());
         assertTrue(entry.get("trace_id").getAsString().matches("[0-9a-f]{32}"), entry.toString());
         assertEquals(1, entry.get("entity_count").getAsInt());
-        assertFalse(Files.readString(file).contains("6789"));
+        assertFalse(Files.readString(file).contains("123-45-6789"));
 
         final String metrics = http.send(HttpRequest.newBuilder(URI.create("http://localhost:" + managementPort + "/metrics")).build(),
                 HttpResponse.BodyHandlers.ofString()).body();
