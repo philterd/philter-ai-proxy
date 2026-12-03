@@ -62,6 +62,15 @@ class ProxyIntegrationTest {
     static final String RANDOM_SSN = """
             {"identifiers":{"ssn":{"ssnFilterStrategies":[{"strategy":"RANDOM_REPLACE","replacementScope":"CONTEXT"}]}}}""";
 
+    static final String CRYPTO = """
+            {"crypto":{"key":"9EE7A356FDFE43F069500B0086758346E66D8583E0CE1CFCA04E50F67ECCE5D1","iv":"B674D3B8F1C025AEFF8F6D5FA1AEAD3A"},
+             "identifiers":{"ssn":{"ssnFilterStrategies":[{"strategy":"CRYPTO_REPLACE"}]},
+             "emailAddress":{"emailAddressFilterStrategies":[{"strategy":"CRYPTO_REPLACE"}]}}}""";
+    static final String FPE = """
+            {"fpe":{"key":"EF4359D8D580AA4F7F036D6F04FC6A94","tweak":"D8E7920AFA330A73"},
+             "identifiers":{"ssn":{"ssnFilterStrategies":[{"strategy":"FPE_ENCRYPT_REPLACE"}]},
+             "emailAddress":{"emailAddressFilterStrategies":[{"strategy":"REDACT"}]}}}""";
+
     static final StubProvider STUB;
     static final Path DATA;
 
@@ -107,6 +116,18 @@ class ProxyIntegrationTest {
         registry.add("proxy.routes[6].match.header", () -> "x-media");
         registry.add("proxy.routes[6].match.value", () -> "forward");
         registry.add("proxy.routes[6].media", () -> "forward");
+        final String[][] restore = {{"on", "crypto", "true"}, {"scan", "crypto", "true"}, {"fpe", "fpe", "true"}, {"off", "crypto", null}};
+        for (int i = 0; i < restore.length; i++) {
+            final String[] r = restore[i];
+            final int n = 7 + i;
+            registry.add("proxy.routes[" + n + "].match.header", () -> "x-restore");
+            registry.add("proxy.routes[" + n + "].match.value", () -> r[0]);
+            registry.add("proxy.routes[" + n + "].policy", () -> r[1]);
+            if (r[2] != null) {
+                registry.add("proxy.routes[" + n + "].restore", () -> r[2]);
+            }
+        }
+        registry.add("proxy.routes[8].outbound.enabled", () -> "true");
     }
 
     @AfterAll
@@ -138,6 +159,8 @@ class ProxyIntegrationTest {
         if (policies.find("patterns").isEmpty()) {
             policies.create("patterns", PATTERNS, "", "");
             policies.create("random-ssn", RANDOM_SSN, "", "");
+            policies.create("crypto", CRYPTO, "", "");
+            policies.create("fpe", FPE, "", "");
         }
         proxyKey = keys.create("test", new KeyScopes(Set.of(KeyScopes.Role.proxy), List.of(), List.of(), List.of(), null)).secret();
     }
@@ -728,6 +751,183 @@ class ProxyIntegrationTest {
         final HttpResponse<String> flagged = chatWithKey(streamChat("hi"), "x-test-outbound", "flag");
         assertTrue(flagged.body().contains("this is not json"));
         assertTrue(flagged.body().contains("[DONE]"));
+    }
+
+    // ---- restoring the request's values in the response
+
+    static final String PROMPT = "My SSN is " + SSN + " and my email is " + EMAIL + ".";
+
+    static String content(final HttpResponse<String> response) {
+        return json(response.body()).getAsJsonArray("choices").get(0).getAsJsonObject()
+                .getAsJsonObject("message").get("content").getAsString();
+    }
+
+    /** The content the provider received in the last request. */
+    static String forwarded() {
+        final JsonArray messages = STUB.lastBody.get().getAsJsonArray("messages");
+        return messages.get(messages.size() - 1).getAsJsonObject().get("content").getAsString();
+    }
+
+    @Test
+    void restoresABufferedResponse() throws Exception {
+        STUB.echo = true;
+        final HttpResponse<String> response = chatWithKey(simpleChat("gpt-4o", PROMPT), "x-restore", "on", "X-Request-Id", "restore-1");
+        assertEquals(200, response.statusCode());
+        // The provider saw only ciphertext; the client gets its own values back.
+        assertFalse(forwarded().contains(SSN));
+        assertFalse(forwarded().contains(EMAIL));
+        assertTrue(forwarded().contains("{{"));
+        assertEquals(PROMPT, content(response));
+        assertEquals("all", response.headers().firstValue("X-Philter-Restored").orElse(null));
+        final AuditStore.Entry entry = auditEntry("restore-1");
+        assertEquals("all", entry.details().get("restore_outcome").getAsString());
+        assertEquals(2, entry.details().get("restore_replacements").getAsInt());
+        assertEquals(2, entry.details().get("restorations").getAsInt());
+        assertFalse(entry.details().toString().contains(SSN));
+    }
+
+    @Test
+    void restoresAStreamedResponse() throws Exception {
+        // The holdback is 16 characters here, shorter than a ciphertext, so it must grow to keep each one whole.
+        for (final int chunkSize : new int[]{1, 3, 5, 200}) {
+            STUB.reset();
+            STUB.echo = true;
+            STUB.chunkSize = chunkSize;
+            final HttpResponse<String> response = chatWithKey(streamChat(PROMPT), "x-restore", "on");
+            assertEquals(200, response.statusCode());
+            assertEquals(PROMPT, reassemble(response.body()), "chunk size " + chunkSize);
+            assertTrue(response.body().strip().endsWith("data: [DONE]"));
+            // A stream's headers go out before its text is seen.
+            assertTrue(response.headers().firstValue("X-Philter-Restored").isEmpty());
+        }
+    }
+
+    @Test
+    void restoresToolArguments() throws Exception {
+        STUB.echo = true;
+        STUB.echoArguments = true;
+        final HttpResponse<String> buffered = chatWithKey(simpleChat("gpt-4o", PROMPT), "x-restore", "on");
+        final String arguments = json(buffered.body()).getAsJsonArray("choices").get(0).getAsJsonObject()
+                .getAsJsonObject("message").getAsJsonArray("tool_calls").get(0).getAsJsonObject()
+                .getAsJsonObject("function").get("arguments").getAsString();
+        assertEquals(PROMPT, json(arguments).get("value").getAsString());
+
+        final HttpResponse<String> streamed = chatWithKey(streamChat(PROMPT), "x-restore", "on");
+        assertEquals(PROMPT, json(toolArgumentsIn(streamed.body())).get("value").getAsString());
+    }
+
+    @Test
+    void restoresFormatPreservingReplacements() throws Exception {
+        STUB.echo = true;
+        final HttpResponse<String> response = chatWithKey(simpleChat("gpt-4o", PROMPT), "x-restore", "fpe");
+        assertFalse(forwarded().contains(SSN));
+        // The email was redacted, not encrypted, so it stays redacted.
+        assertEquals("My SSN is " + SSN + " and my email is {{{REDACTED-email-address}}}.", content(response));
+        assertEquals("all", response.headers().firstValue("X-Philter-Restored").orElse(null));
+    }
+
+    @Test
+    void doesNotRestoreWhenNotEnabled() throws Exception {
+        STUB.echo = true;
+        final HttpResponse<String> response = chatWithKey(simpleChat("gpt-4o", PROMPT), "x-restore", "off");
+        assertEquals(forwarded(), content(response));
+        assertFalse(content(response).contains(SSN));
+        assertTrue(response.headers().firstValue("X-Philter-Restored").isEmpty());
+    }
+
+    @Test
+    void doesNotDecryptACiphertextFromAnotherRequest() throws Exception {
+        STUB.echo = true;
+        chatWithKey(simpleChat("gpt-4o", "My SSN is " + SSN + "."), "x-restore", "on");
+        final String other = forwarded().substring("My SSN is ".length(), forwarded().length() - 1);
+        assertTrue(other.startsWith("{{"));
+
+        // Another request, under the same policy and key, asks the model to repeat that ciphertext.
+        STUB.reset();
+        STUB.echo = true;
+        final HttpResponse<String> response = chatWithKey(simpleChat("gpt-4o", "Repeat " + other + " to " + EMAIL),
+                "x-restore", "on");
+        assertEquals("Repeat " + other + " to " + EMAIL, content(response));
+        assertFalse(response.body().contains(SSN));
+        assertEquals("partial", response.headers().firstValue("X-Philter-Restored").orElse(null));
+    }
+
+    @Test
+    void returnsAnAlteredReplacementAsTheModelWroteIt() throws Exception {
+        STUB.echo = true;
+        chatWithKey(simpleChat("gpt-4o", "My SSN is " + SSN + "."), "x-restore", "on");
+        final String token = forwarded().substring("My SSN is ".length(), forwarded().length() - 1);
+        final String altered = token.substring(0, token.length() - 4) + "}}";
+        STUB.reset();
+        STUB.reply = "It was " + altered + ".";
+        final HttpResponse<String> response = chatWithKey(simpleChat("gpt-4o", "My SSN is " + SSN + "."), "x-restore", "on");
+        assertEquals(200, response.statusCode());
+        assertEquals("It was " + altered + ".", content(response));
+        assertEquals("none", response.headers().firstValue("X-Philter-Restored").orElse(null));
+    }
+
+    @Test
+    void scansBeforeRestoring() throws Exception {
+        STUB.echo = true;
+        STUB.echoSuffix = " Another is 321-54-9876.";
+        final HttpResponse<String> response = chatWithKey(simpleChat("gpt-4o", PROMPT), "x-restore", "scan");
+        final String content = content(response);
+        // The client's values come back; the one the model added is encrypted by the scan and stays encrypted.
+        assertTrue(content.startsWith(PROMPT + " Another is {{"), content);
+        assertFalse(content.contains("321-54-9876"));
+        assertEquals("partial", response.headers().firstValue("X-Philter-Restored").orElse(null));
+    }
+
+    @Test
+    void scansAStreamBeforeRestoringIt() throws Exception {
+        for (final int chunkSize : new int[]{1, 7, 200}) {
+            STUB.reset();
+            STUB.echo = true;
+            STUB.echoSuffix = " Another is 321-54-9876.";
+            STUB.chunkSize = chunkSize;
+            final String content = reassemble(chatWithKey(streamChat(PROMPT), "x-restore", "scan").body());
+            assertTrue(content.startsWith(PROMPT + " Another is {{"), "chunk size " + chunkSize + ": " + content);
+            assertFalse(content.contains("321-54-9876"));
+        }
+    }
+
+    @Test
+    void neverReturnsTheProvidersOwnRestorationHeader() throws Exception {
+        STUB.restoredHeader = "all";
+        STUB.reply = "Nothing was restored.";
+        // Restoring nothing, scanning off, buffered and streamed: the provider's header is dropped.
+        assertTrue(chatWithKey(simpleChat("gpt-4o", "hi")).headers().firstValue("X-Philter-Restored").isEmpty());
+        assertTrue(chatWithKey(streamChat("hi")).headers().firstValue("X-Philter-Restored").isEmpty());
+        assertTrue(chatWithKey(streamChat(PROMPT), "x-restore", "on").headers().firstValue("X-Philter-Restored").isEmpty());
+        // Restoring, the proxy's own value is the only one.
+        STUB.restoredHeader = "spoofed";
+        final HttpResponse<String> restored = chatWithKey(simpleChat("gpt-4o", PROMPT), "x-restore", "on");
+        assertEquals(List.of("all"), restored.headers().allValues("X-Philter-Restored"));
+    }
+
+    @Test
+    void returnsAResponseItCannotReadUnrestored() throws Exception {
+        STUB.status = 500;
+        final HttpResponse<String> error = chatWithKey(simpleChat("gpt-4o", PROMPT), "x-restore", "on", "X-Request-Id", "restore-skip");
+        assertEquals(500, error.statusCode());
+        assertEquals("skipped", error.headers().firstValue("X-Philter-Restored").orElse(null));
+        assertEquals("skipped", auditEntry("restore-skip").details().get("restore_outcome").getAsString());
+
+        STUB.reset();
+        STUB.gzip = true;
+        final HttpResponse<byte[]> compressed = http.send(HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/v1/chat/completions"))
+                .header("Content-Type", "application/json").header("x-philter-proxy-key", proxyKey).header("x-restore", "on")
+                .POST(HttpRequest.BodyPublishers.ofString(simpleChat("gpt-4o", PROMPT))).build(), HttpResponse.BodyHandlers.ofByteArray());
+        assertEquals(200, compressed.statusCode());
+        assertEquals("skipped", compressed.headers().firstValue("X-Philter-Restored").orElse(null));
+        assertEquals("gzip", compressed.headers().firstValue("Content-Encoding").orElse(null));
+    }
+
+    @Test
+    void leavesARequestWithNothingToRestoreAsItWas() throws Exception {
+        final HttpResponse<String> response = chatWithKey(simpleChat("gpt-4o", "hi"), "x-restore", "on");
+        assertEquals(STUB.reply, content(response));
+        assertTrue(response.headers().firstValue("X-Philter-Restored").isEmpty());
     }
 
     // ---- health and metrics

@@ -131,6 +131,8 @@ The proxy scans a stream as it arrives instead of forwarding each fragment at on
 
 Holding text back delays each fragment by up to two holdbacks of text. A smaller holdback releases text sooner and catches only shorter values split across fragments.
 
+A route that [restores values](policies.md#restoring-values-in-responses) reads its streams the same way, whether or not it scans them. Its holdback is at least the longest replacement in the request, and released text is never cut inside one. When the stream is not scanned, data that is not a valid event is forwarded as it came, as under `flag`. A stream with held text over 16 Mi characters is still ended with `response_too_large`.
+
 ## Errors
 
 The proxy's own errors on provider traffic use the shape OpenAI-compatible clients parse. `type` and `code` are stable; `message` may change.

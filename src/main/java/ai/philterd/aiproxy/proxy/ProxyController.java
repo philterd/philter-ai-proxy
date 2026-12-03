@@ -23,6 +23,7 @@ import ai.philterd.aiproxy.providers.ProviderRegistry;
 import ai.philterd.aiproxy.redaction.PolicyException;
 import ai.philterd.aiproxy.redaction.RedactionException;
 import ai.philterd.aiproxy.redaction.Redactor;
+import ai.philterd.aiproxy.redaction.Restorer;
 import ai.philterd.aiproxy.redaction.Redactor.Redaction;
 import ai.philterd.aiproxy.security.ApiKey;
 import ai.philterd.aiproxy.security.Authenticator;
@@ -67,6 +68,8 @@ public class ProxyController {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(ProxyController.class);
     private static final int MAX_REQUEST_ID_LENGTH = 128;
+    /** Says whether the request's values were put back in a response: all, partial, none, or skipped. */
+    static final String RESTORED_HEADER = "X-Philter-Restored";
 
     private final ProxyProperties properties;
     private final Authenticator authenticator;
@@ -331,6 +334,7 @@ public class ProxyController {
         // that is neither still works while its route's policy cannot be used.
         final Redactor.Session session = body != null || (resolved.outbound().enabled() && supported) ? session(exchange) : null;
         byte[] forward = raw;
+        Restorer restorer = null;
         if (body != null) {
             final TextSlots slots = dialect.requestText(path, body);
             final long start = System.nanoTime();
@@ -345,6 +349,11 @@ public class ProxyController {
             }
             metrics.redaction(exchange.provider, exchange.policy, exchange.redactLatency);
             forward = body.toString().getBytes(StandardCharsets.UTF_8);
+            // Only the replacements made here are put back, so restoring decrypts nothing.
+            restorer = resolved.restore() ? Restorer.of(redactions) : null;
+            if (restorer != null) {
+                exchange.restoreReplacements = restorer.replacements();
+            }
         }
 
         final HttpResponse<InputStream> upstream = send(route, request, forwardPath, forward, exchange);
@@ -352,44 +361,77 @@ public class ProxyController {
             metrics.upstreamError(exchange.provider, upstream.statusCode());
         }
         final ProxyProperties.Outbound outbound = resolved.outbound();
+        final boolean scanning = outbound.enabled();
         try (InputStream in = upstream.body()) {
             final String responseType = upstream.headers().firstValue("content-type").orElse("");
             final Framing framing = dialect.framing(responseType);
             final boolean success = upstream.statusCode() >= 200 && upstream.statusCode() < 300;
             exchange.streamed = framing != null;
-            if (outbound.enabled() && upstream.statusCode() < 400 && !success) {
+            if (scanning && upstream.statusCode() < 400 && !success) {
                 // A redirect or other non-error status the proxy does not follow: its body is not scanned.
                 throw unscannable();
             }
             // A response from an endpoint the proxy cannot scan, forwarded under unsupported-endpoints: forward, is
             // returned unscanned, as documented, rather than read with a dialect that does not know its shape.
-            if (!outbound.enabled() || !success || !supported) {
-                passThrough(response, upstream, in, framing != null, exchange);
+            if (!scanning && restorer == null || !success || !supported) {
+                passThrough(response, upstream, in, framing != null, restorer, exchange);
                 return;
             }
-            exchange.outboundAction = outbound.action().code();
+            if (scanning) {
+                exchange.outboundAction = outbound.action().code();
+            }
+            // A response the proxy cannot read is refused when it is scanned, since it would leak what scanning
+            // removes. When it is only restored, it is returned unrestored, which leaks nothing.
             final String encoding = upstream.headers().firstValue("content-encoding").orElse("identity").strip();
             if (!encoding.isEmpty() && !encoding.equalsIgnoreCase("identity")) {
-                // The proxy asks for an uncompressed response; one that arrives compressed cannot be scanned.
-                throw unscannable();
+                // The proxy asks for an uncompressed response; one that arrives compressed cannot be read.
+                unreadable(scanning, response, upstream, in, framing != null, restorer, exchange);
+                return;
             }
             if (framing != null) {
                 final StreamDialect streamDialect = dialect.streamDialect(path);
                 if (streamDialect == null) {
-                    throw unscannable();
+                    unreadable(scanning, response, upstream, in, true, restorer, exchange);
+                    return;
                 }
-                scanStream(response, upstream, in, framing, streamDialect, session, outbound.action(), exchange);
+                scanStream(response, upstream, in, framing, streamDialect, scanning ? session : null, outbound.action(),
+                        restorer, exchange);
             } else if (isBinary(responseType)) {
                 // Generated audio carries no text the proxy reads, and is documented as not scanned. A binary response
                 // from any other endpoint is not one the proxy expects, so it is not returned unscanned.
-                if (!dialect.binaryResponse(path)) {
+                if (scanning && !dialect.binaryResponse(path)) {
                     throw unscannable();
                 }
-                passThrough(response, upstream, in, false, exchange);
+                passThrough(response, upstream, in, false, restorer, exchange);
             } else {
-                scanBuffered(response, upstream, in, dialect, path, session, outbound.action(), exchange);
+                scanBuffered(response, upstream, in, dialect, path, scanning ? session : null, outbound.action(),
+                        restorer, exchange);
             }
         }
+    }
+
+    /** A response that cannot be read: refused when it is scanned, else returned unrestored. */
+    private void unreadable(final boolean scanning, final HttpServletResponse response, final HttpResponse<InputStream> upstream,
+                            final InputStream in, final boolean streaming, final Restorer restorer, final Exchange exchange)
+            throws ProxyError, IOException {
+        if (scanning) {
+            throw unscannable();
+        }
+        passThrough(response, upstream, in, streaming, restorer, exchange);
+    }
+
+    /** Records that the response was returned without being restored, and says so in its headers. */
+    private void skipped(final HttpServletResponse response, final Exchange exchange) {
+        exchange.restoreOutcome = Restorer.Outcome.SKIPPED.code();
+        response.setHeader(RESTORED_HEADER, exchange.restoreOutcome);
+        metrics.restoration(exchange.provider, exchange.restoreOutcome);
+    }
+
+    /** Records how restoring the response went. */
+    private void restored(final Restorer restorer, final Exchange exchange) {
+        exchange.restoreOutcome = restorer.outcome().code();
+        exchange.restorations = restorer.restorations();
+        metrics.restoration(exchange.provider, exchange.restoreOutcome);
     }
 
     private static boolean isBinary(final String contentType) {
@@ -464,12 +506,26 @@ public class ProxyController {
     }
 
     private void passThrough(final HttpServletResponse response, final HttpResponse<InputStream> upstream, final InputStream in,
-                             final boolean streaming, final Exchange exchange) throws IOException {
+                             final boolean streaming, final Restorer restorer, final Exchange exchange) throws IOException {
+        passThrough(response, upstream, in, streaming, restorer, new byte[0], exchange);
+    }
+
+    /**
+     * Copies the response unchanged, after {@code first}, bytes already read from it. With a restorer, the response
+     * is not restored, and its headers say so.
+     */
+    private void passThrough(final HttpServletResponse response, final HttpResponse<InputStream> upstream, final InputStream in,
+                             final boolean streaming, final Restorer restorer, final byte[] first, final Exchange exchange)
+            throws IOException {
+        if (restorer != null) {
+            skipped(response, exchange);
+        }
         // The body is copied unchanged, so its encoding is too.
         copyHeaders(upstream, response, true);
         response.setStatus(upstream.statusCode());
         exchange.status = upstream.statusCode();
         final OutputStream out = response.getOutputStream();
+        out.write(first);
         final byte[] buffer = new byte[8192];
         int n;
         while (true) {
@@ -493,35 +549,64 @@ public class ProxyController {
         out.flush();
     }
 
+    /**
+     * Reads the whole response, scans it when {@code session} is set, and restores it when {@code restorer} is set.
+     * Scanning comes first, so the values put back are not redacted again.
+     */
     private void scanBuffered(final HttpServletResponse response, final HttpResponse<InputStream> upstream, final InputStream in,
                               final ProviderDialect dialect, final String path, final Redactor.Session session,
-                              final Action action, final Exchange exchange) throws IOException, ProxyError {
+                              final Action action, final Restorer restorer, final Exchange exchange) throws IOException, ProxyError {
         final long limit = properties.limits().maxResponseBodyBytes();
         final byte[] raw = in.readNBytes((int) limit + 1);
         if (raw.length > limit) {
+            if (session == null) {
+                passThrough(response, upstream, in, false, restorer, raw, exchange);
+                return;
+            }
             throw new ProxyError(502, "provider_error", "response_too_large",
                     "the provider's response is larger than the proxy will scan");
         }
         final JsonElement json = StrictJson.parse(new String(raw, StandardCharsets.UTF_8));
         if (json == null || !json.isJsonObject() && !json.isJsonArray()) {
+            if (session == null) {
+                passThrough(response, upstream, in, false, restorer, raw, exchange);
+                return;
+            }
             throw unscannable();
         }
         final TextSlots slots = dialect.responseText(path, json);
-        final List<Redaction> redactions = redact(session, slots.texts(), exchange);
-        // Under flag the response is never changed; otherwise revealing data would expose what is redacted or blocked.
-        boolean changed = action != Action.FLAG && dialect.removeRevealingData(path, json);
-        final List<Span> found = new ArrayList<>();
-        redactions.forEach(r -> found.addAll(r.spans()));
-        exchange.countOutbound(found);
-        if (!found.isEmpty()) {
-            switch (action) {
-                case BLOCK -> throw new ProxyError(403, "pii_blocked", "outbound_blocked", "response blocked: PII detected");
-                case FLAG -> LOGGER.warn("PII detected in the response to request {}: {}", exchange.requestId, exchange.outboundEntityCounts);
-                case REDACT -> {
-                    slots.apply(redactions.stream().map(Redaction::text).toList());
-                    changed = true;
+        final List<String> texts = slots.texts();
+        List<String> out = texts;
+        boolean changed = false;
+        if (session != null) {
+            final List<Redaction> redactions = redact(session, texts, exchange);
+            // Under flag the response is never changed; otherwise revealing data would expose what is redacted or blocked.
+            changed = action != Action.FLAG && dialect.removeRevealingData(path, json);
+            final List<Span> found = new ArrayList<>();
+            redactions.forEach(r -> found.addAll(r.spans()));
+            exchange.countOutbound(found);
+            if (!found.isEmpty()) {
+                switch (action) {
+                    case BLOCK -> throw new ProxyError(403, "pii_blocked", "outbound_blocked", "response blocked: PII detected");
+                    case FLAG -> LOGGER.warn("PII detected in the response to request {}: {}", exchange.requestId, exchange.outboundEntityCounts);
+                    case REDACT -> {
+                        out = redactions.stream().map(Redaction::text).toList();
+                        changed = true;
+                    }
                 }
             }
+        }
+        if (restorer != null) {
+            final List<String> restored = out.stream().map(restorer::restore).toList();
+            if (!restored.equals(out)) {
+                out = restored;
+                changed = true;
+            }
+            restored(restorer, exchange);
+            response.setHeader(RESTORED_HEADER, exchange.restoreOutcome);
+        }
+        if (out != texts) {
+            slots.apply(out);
         }
         final byte[] body = changed ? json.toString().getBytes(StandardCharsets.UTF_8) : raw;
         copyHeaders(upstream, response, false);
@@ -533,14 +618,14 @@ public class ProxyController {
 
     private void scanStream(final HttpServletResponse response, final HttpResponse<InputStream> upstream, final InputStream in,
                             final Framing framing, final StreamDialect streamDialect, final Redactor.Session session,
-                            final Action action, final Exchange exchange) throws IOException {
+                            final Action action, final Restorer restorer, final Exchange exchange) throws IOException {
         copyHeaders(upstream, response, false);
         response.setStatus(upstream.statusCode());
         exchange.status = upstream.statusCode();
         final OutputStream out = response.getOutputStream();
         final boolean[] clientGone = {false};
-        final StreamScanner scanner = new StreamScanner(framing, streamDialect, session::redact, action,
-                properties.streaming().holdbackCharacters(), bytes -> {
+        final StreamScanner scanner = new StreamScanner(framing, streamDialect, session == null ? null : session::redact, action,
+                restorer, properties.streaming().holdbackCharacters(), bytes -> {
                     try {
                         out.write(bytes);
                         out.flush();
@@ -576,6 +661,10 @@ public class ProxyController {
             endStream(out, framing, exchange, "redaction_error", "redaction_failed", "scanning the response failed; the stream was ended");
         } finally {
             exchange.countOutbound(scanner.detections());
+            if (restorer != null) {
+                // A stream's headers are sent before its text is seen, so the outcome is in the audit log only.
+                restored(restorer, exchange);
+            }
         }
     }
 
@@ -594,7 +683,9 @@ public class ProxyController {
         for (final Map.Entry<String, List<String>> header : upstream.headers().map().entrySet()) {
             final String name = header.getKey();
             final String lower = name.toLowerCase(Locale.ROOT);
-            if (name.startsWith(":") || (UpstreamClient.NOT_RETURNED.contains(lower) && !(keepEncoding && lower.equals("content-encoding")))) {
+            // The restoration header is the proxy's own: one from the provider would misreport what was restored.
+            if (name.startsWith(":") || lower.equals(RESTORED_HEADER.toLowerCase(Locale.ROOT))
+                    || (UpstreamClient.NOT_RETURNED.contains(lower) && !(keepEncoding && lower.equals("content-encoding")))) {
                 continue;
             }
             for (final String value : header.getValue()) {

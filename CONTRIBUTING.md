@@ -47,6 +47,10 @@ Test fixtures use invented values only: never a real person's name, email addres
 
 `test/contract/run.sh` runs each provider's official SDK (OpenAI, Azure OpenAI, Anthropic, Google Gen AI, boto3, and Ollama) against the proxy and a provider simulator, with a real Ollama server. It needs Docker. See `test/contract/README.md`.
 
+### Spec check
+
+`test/spec/run.sh` sends typical requests through the proxy to [Steady](https://www.npmjs.com/package/@stdy/cli) serving OpenAI's and Anthropic's own OpenAPI specs, the specs their Python SDKs test against (Anthropic's SDK with the same Steady version, OpenAI's with its own fork of Steady). It fails when the proxy forwards a request the spec refuses (Steady answers `400`) or cannot read a response Steady generates from the spec. It needs Java 25, Node, and Python 3 with PyYAML; build the jar first with `./mvnw -B package -DskipTests`. The specs are pinned to a commit and SHA-256 in `run.sh`, and Steady to the hashes in `test/spec/package-lock.json`. It does not check streams (Steady answers a streaming request with plain JSON) or restoration (its responses are generated, not echoed). `.github/workflows/spec.yml` runs it on every push and pull request.
+
 ### Fuzz tests
 
 `ParserFuzzTest` fuzzes, with [Jazzer](https://github.com/CodeIntelligenceTesting/jazzer), the code that reads what clients and providers send: path decoding, the SSE, NDJSON, and AWS event stream framings, each dialect's request and response fields, and each dialect's stream reader. `./mvnw verify` runs only each target's saved inputs. To fuzz one target:

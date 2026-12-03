@@ -83,6 +83,7 @@ proxy:
 | `proxy.defaults.outbound.enabled` | `false` | Whether responses to requests no route matches are scanned. |
 | `proxy.defaults.outbound.action` | `redact` | `redact`, `block`, or `flag`. See [Actions](api.md#actions). |
 | `proxy.defaults.unsupported-endpoints` | `reject` | `reject` refuses a request with a body to an endpoint the proxy cannot redact; when response scanning is on, a request to an endpoint whose response it cannot scan; and any request to such an endpoint of a provider the proxy authenticates to itself (Vertex AI, Bedrock, and Azure OpenAI with Entra ID). `forward` sends such requests on unredacted, with responses unscanned. See [Supported request types](api.md#supported-request-types). |
+| `proxy.defaults.restore` | `false` | Whether the request's `CRYPTO_REPLACE` and `FPE_ENCRYPT_REPLACE` values are put back in the response. See [Restoring values in responses](policies.md#restoring-values-in-responses). |
 | `proxy.defaults.media` | `reject` | `reject` refuses a request carrying images, audio, video, or files, which the proxy does not redact; `forward` sends it on with the media unchanged. See [Images, audio, and files are not redacted](api.md#images-audio-and-files-are-not-redacted). |
 | `proxy.routes` | none | Routes, in order; see [Routes](#routes). |
 
@@ -203,6 +204,7 @@ A route chooses the policy, context, and response scanning for the requests it m
 | `outbound.enabled`, `outbound.action` | Response scanning for the route. A route without `outbound` does not scan responses. |
 | `media` | `reject` or `forward` for requests carrying images, audio, video, or files. Without one, `proxy.defaults.media`. |
 | `unsupported-endpoints` | `reject` or `forward` for requests the proxy cannot redact or scan. Without one, `proxy.defaults.unsupported-endpoints`. Pair `forward` with `match.path` to allow one endpoint. |
+| `restore` | `true` to put the request's encrypted values back in the response. Without one, `proxy.defaults.restore`. |
 
 A key created with a `policy` overrides the route's policy. See [Choosing the policy for a request](policies.md#choosing-the-policy-for-a-request).
 

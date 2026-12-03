@@ -74,3 +74,5 @@ proxy:
     media: reject
     # reject: refuse requests the proxy cannot redact, or whose responses it cannot scan when scanning is on.
     unsupported-endpoints: reject
+    # Put the request's CRYPTO_REPLACE and FPE_ENCRYPT_REPLACE values back in the response.
+    restore: false

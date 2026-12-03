@@ -75,6 +75,12 @@ public class ProxyMetrics {
                 .tag("provider", nonNull(provider)).register(registry).increment();
     }
 
+    /** One response restored, by its outcome: all, partial, none, or skipped. */
+    public void restoration(final String provider, final String outcome) {
+        Counter.builder("philter.proxy.restorations").description("Responses with the request's values put back, by outcome.")
+                .tag("provider", nonNull(provider)).tag("outcome", outcome).register(registry).increment();
+    }
+
     public void concurrencyShed() {
         Counter.builder("philter.proxy.concurrency.shed").description("Requests refused at the concurrency limit.")
                 .register(registry).increment();

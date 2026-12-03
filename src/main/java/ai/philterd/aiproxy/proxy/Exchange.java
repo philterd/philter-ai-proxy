@@ -46,6 +46,10 @@ final class Exchange {
     boolean streamed;
     String outboundAction;
     final Map<String, Integer> outboundEntityCounts = new TreeMap<>();
+    /** Set when the response's values are restored: how many replacements could be, and how many times one was. */
+    Integer restoreReplacements;
+    int restorations;
+    String restoreOutcome;
 
     Exchange(final String requestId, final String clientIp) {
         this.requestId = requestId;
@@ -91,6 +95,11 @@ final class Exchange {
             d.put("outbound_action", outboundAction);
             d.put("outbound_entity_count", outboundEntityCounts.values().stream().mapToInt(Integer::intValue).sum());
             d.put("outbound_entity_types", outboundEntityCounts);
+        }
+        if (restoreOutcome != null) {
+            d.put("restore_outcome", restoreOutcome);
+            d.put("restore_replacements", restoreReplacements);
+            d.put("restorations", restorations);
         }
         if (errorCode != null) {
             d.put("error_type", errorType);

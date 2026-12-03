@@ -120,4 +120,39 @@ Either way, a strategy reuses replacements only when it sets `"replacementScope"
 
 ## Reversible strategies
 
-`CRYPTO_REPLACE` and `FPE_ENCRYPT_REPLACE` encrypt a value instead of removing it, with a key the policy supplies (or names as an allowed environment variable). The proxy does not restore encrypted values in responses, and does not yet offer a re-identification endpoint; that is tracked in [#21](https://github.com/philterd/philter-ai-proxy/issues/21).
+`CRYPTO_REPLACE` and `FPE_ENCRYPT_REPLACE` encrypt a value instead of removing it, with a key the policy supplies (or names as an allowed environment variable).
+
+### Restoring values in responses
+
+With `restore: true` on a route, or in `proxy.defaults`, the proxy puts the request's original values back in the response, so the provider sees only the encrypted values and the client gets its own back. It is off by default.
+
+```yaml
+proxy:
+  routes:
+    - match:
+        path: /v1/chat/completions
+      policy: encrypt-pii
+      restore: true
+```
+
+- **Only this request's values are restored, where they stand alone.** The proxy keeps, in memory and for the one request, each `CRYPTO_REPLACE` and `FPE_ENCRYPT_REPLACE` replacement it made and the value it replaced, and puts those values back where the replacements appear in the response. A replacement that starts or ends with a letter or digit, such as a format-preserving number, is restored only where the text around it does not continue it, so one inside a longer number is left alone. It decrypts nothing, so an encrypted value from another request, even under the same policy and key, is returned as it is. The originals are not written to the database or the logs.
+- **Other strategies are not restored.** A value `FPE_ENCRYPT_REPLACE` could not encrypt, which is redacted instead, stays redacted.
+- **The round trip is not guaranteed.** A model can drop, split, shorten, or reformat a replacement, such as adding dashes to a format-preserving number. Such a value no longer matches and is returned as the model wrote it.
+- **With response scanning on,** the response is scanned first and restored after, so the restored values are not redacted again, and a value the model added that the scan encrypts stays encrypted.
+- **Streamed responses** are restored as they are released. The holdback grows to the longest replacement in the request, so each is seen whole, which can delay text further. See [Streamed responses](api.md#streamed-responses).
+- **A response the proxy cannot read** is returned unrestored rather than refused: a provider error (status 400 and above), a compressed response, one that is not strictly valid JSON, a binary response such as speech, and one from an endpoint whose response the proxy cannot read. A buffered response larger than `proxy.limits.max-response-body-bytes` is returned unrestored too, unless it is also scanned.
+
+A JSON number in a response, such as one in tool-call arguments, is restored as a string.
+
+The response carries `X-Philter-Restored` when the request had values to restore and the outcome is known before the body is sent, which is every response except a stream that is read:
+
+| Value | Meaning |
+|---|---|
+| `all` | Nothing left in the response looks like an unrestored `CRYPTO_REPLACE` value. |
+| `partial` | Some values were restored, and something shaped like a `CRYPTO_REPLACE` value (`{{...}}`) was left: one the model altered, one from another request, or one the response scan encrypted. |
+| `none` | Nothing was restored, and something shaped like a `CRYPTO_REPLACE` value was left. |
+| `skipped` | The proxy could not read the response, so it was returned unrestored. |
+
+The header detects only leftover values shaped like `CRYPTO_REPLACE` output. An altered `FPE_ENCRYPT_REPLACE` value looks like ordinary data and is not detected, so `all` does not prove every value came back. A provider's own `X-Philter-Restored` header is never returned. The audit log records the outcome for streams too; see [Audit log](monitoring.md#audit-log).
+
+The proxy has no re-identification endpoint. To restore values outside a request, such as in a response stored for later, use Philter's `POST /api/reidentify` and `POST /api/reidentify/text` with the same policy and key.

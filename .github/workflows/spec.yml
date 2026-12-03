@@ -1,0 +1,46 @@
+name: Spec check
+
+# Sends typical requests through the proxy to Steady serving OpenAI's and Anthropic's own OpenAPI specs, and fails
+# when the proxy forwards a request the spec refuses or cannot read a response Steady generates from the spec. See test/spec/.
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  spec:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Set up Java
+      uses: actions/setup-java@v6
+      with:
+        distribution: temurin
+        java-version: '25'
+        cache: maven
+
+    - name: Set up Node
+      uses: actions/setup-node@v7
+      with:
+        node-version: '22'
+
+    - name: Set up Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: '3.13'
+
+    - name: Install PyYAML
+      run: python3 -m pip install PyYAML==6.0.4
+
+    - name: Build the proxy
+      run: ./mvnw -B package -DskipTests
+
+    - name: Check requests against the specs
+      run: test/spec/run.sh

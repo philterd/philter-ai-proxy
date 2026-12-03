@@ -19,6 +19,7 @@ import ai.philterd.aiproxy.config.ProxyProperties.Action;
 import ai.philterd.aiproxy.proxy.TextSlots;
 import ai.philterd.aiproxy.redaction.RedactionException;
 import ai.philterd.aiproxy.redaction.Redactor.Redaction;
+import ai.philterd.aiproxy.redaction.Restorer;
 import ai.philterd.phileas.model.filtering.Span;
 import com.google.gson.JsonObject;
 
@@ -49,6 +50,10 @@ import java.util.TreeMap;
  * detections are reported; under {@code block} the first detection ends the stream, and nothing that contained the
  * value has been sent. Under {@code redact} and {@code block}, data that is not a JSON event ends the stream rather
  * than being forwarded unscanned.</p>
+ *
+ * <p>With a {@link Restorer}, released text and whole text then have the request's replacements put back, after any
+ * scanning. The holdback is at least the longest replacement, and a release is never cut inside one, so each is seen
+ * whole. Without a scanner the stream is only restored, and is treated as under {@code flag}: nothing is refused.</p>
  */
 public final class StreamScanner {
 
@@ -87,6 +92,7 @@ public final class StreamScanner {
 
     private static final Comparator<Key> ORDER = Comparator.comparing(Key::group).thenComparing(Key::field);
 
+    private final Restorer restorer;
     private final Framing framing;
     private final StreamDialect dialect;
     private final Scanner scanner;
@@ -100,16 +106,27 @@ public final class StreamScanner {
 
     public StreamScanner(final Framing framing, final StreamDialect dialect, final Scanner scanner, final Action action,
                          final int holdback, final Sink sink) {
+        this(framing, dialect, scanner, action, null, holdback, sink);
+    }
+
+    /**
+     * @param scanner  Scans released text, or null to scan nothing.
+     * @param restorer Puts the request's replacements back in released text, or null to restore nothing.
+     */
+    public StreamScanner(final Framing framing, final StreamDialect dialect, final Scanner scanner, final Action action,
+                         final Restorer restorer, final int holdback, final Sink sink) {
         this.framing = framing;
         this.dialect = dialect;
         this.scanner = scanner;
         this.action = action;
-        this.holdback = holdback;
+        this.restorer = restorer;
+        this.holdback = restorer == null ? holdback : Math.max(holdback, restorer.longest());
         this.sink = sink;
     }
 
+    /** The action applied to what is detected. Without a scanner nothing is, which is treated as {@code flag}. */
     public Action action() {
-        return action;
+        return scanner == null ? Action.FLAG : action;
     }
 
     /** Every value detected in the released text, for the audit log. */
@@ -140,7 +157,7 @@ public final class StreamScanner {
             @Override
             public void onUnreadable(final byte[] raw) throws IOException, RedactionException, BlockedException,
                     UnscannableException {
-                if (action != Action.FLAG) {
+                if (action() != Action.FLAG) {
                     throw new UnscannableException();
                 }
                 finishAll();
@@ -215,22 +232,38 @@ public final class StreamScanner {
      * replaced, under {@code flag} left as they are, under {@code block} a detection ends the stream.
      */
     public void scanWhole(final TextSlots slots) throws RedactionException, BlockedException {
+        final List<String> texts = slots.texts();
         final List<String> redacted = new ArrayList<>();
         final List<Span> found = new ArrayList<>();
-        for (final String t : slots.texts()) {
+        for (final String t : texts) {
+            if (scanner == null) {
+                redacted.add(t);
+                continue;
+            }
             final Redaction redaction = scanner.scan(t);
             found.addAll(redaction.spans());
             redacted.add(redaction.text());
         }
-        if (found.isEmpty()) {
-            return;
+        if (!found.isEmpty()) {
+            if (action == Action.BLOCK) {
+                throw new BlockedException();
+            }
+            detections.addAll(found);
         }
-        if (action == Action.BLOCK) {
-            throw new BlockedException();
+        final boolean scanned = !found.isEmpty() && action == Action.REDACT;
+        final List<String> out = scanned ? redacted : new ArrayList<>(texts);
+        boolean restored = false;
+        if (restorer != null) {
+            for (int i = 0; i < out.size(); i++) {
+                final String restoredText = restorer.restore(out.get(i));
+                if (restoredText != null && !restoredText.equals(out.get(i))) {
+                    out.set(i, restoredText);
+                    restored = true;
+                }
+            }
         }
-        detections.addAll(found);
-        if (action == Action.REDACT) {
-            slots.apply(redacted);
+        if (scanned || restored) {
+            slots.apply(out);
         }
     }
 
@@ -251,19 +284,33 @@ public final class StreamScanner {
             return;
         }
         final String t = held.toString();
-        final Redaction redaction = scanner.scan(t);
-        final int cut = cutPoint(t, redaction.spans(), last ? t.length() : t.length() - holdback, last);
+        final List<Span> spans = scanner == null ? List.of() : scanner.scan(t).spans();
+        // Found in the whole held text, so a replacement is judged with the text around it.
+        final List<Restorer.Match> matches = restorer == null ? List.of() : restorer.find(t);
+        // Neither a detected value nor one of the request's replacements is split between releases.
+        final List<int[]> whole = new ArrayList<>();
+        spans.forEach(span -> whole.add(new int[]{span.getCharacterStart(), span.getCharacterEnd()}));
+        matches.forEach(match -> whole.add(new int[]{match.start(), match.end()}));
+        final int cut = cut(t, whole, last ? t.length() : t.length() - holdback, last);
         if (cut <= 0) {
             retryAt.put(key, t.length() * 2);
             return;
         }
         retryAt.remove(key);
-        final List<Span> released = redaction.spans().stream().filter(s -> s.getCharacterEnd() <= cut).toList();
+        final List<Span> released = spans.stream().filter(s -> s.getCharacterEnd() <= cut).toList();
         if (action == Action.BLOCK && !released.isEmpty()) {
             throw new BlockedException();
         }
         detections.addAll(released);
-        final String out = action == Action.REDACT ? rebuild(t, released, cut) : t.substring(0, cut);
+        final List<Span> applied = action == Action.REDACT ? released : List.of();
+        // Scanning comes first: a replacement that overlaps a value the scan replaces is not restored.
+        final List<Restorer.Match> restored = matches.stream().filter(m -> m.end() <= cut)
+                .filter(m -> applied.stream().noneMatch(s -> s.getCharacterStart() < m.end() && m.start() < s.getCharacterEnd()))
+                .toList();
+        if (restorer != null) {
+            restorer.record(t, restored);
+        }
+        final String out = rebuild(t, applied, restored, cut);
         held.delete(0, cut);
         if (!out.isEmpty()) {
             send(dialect.textEvent(key, out));
@@ -275,6 +322,12 @@ public final class StreamScanner {
      * release, and moved back to the start of any detected value it would split.
      */
     public static int cutPoint(final String text, final List<Span> spans, final int limit, final boolean last) {
+        return cut(text, spans.stream().map(span -> new int[]{span.getCharacterStart(), span.getCharacterEnd()}).toList(),
+                limit, last);
+    }
+
+    /** {@link #cutPoint} for ranges of the text, each a start and an end, that must not be split. */
+    static int cut(final String text, final List<int[]> ranges, final int limit, final boolean last) {
         int cut = Math.max(0, Math.min(limit, text.length()));
         if (!last) {
             int i = cut - 1;
@@ -288,14 +341,37 @@ public final class StreamScanner {
         boolean moved = true;
         while (moved) {
             moved = false;
-            for (final Span span : spans) {
-                if (span.getCharacterStart() < cut && span.getCharacterEnd() > cut) {
-                    cut = span.getCharacterStart();
+            for (final int[] range : ranges) {
+                if (range[0] < cut && range[1] > cut) {
+                    cut = range[0];
                     moved = true;
                 }
             }
         }
         return cut;
+    }
+
+    /** The text up to {@code cut} with each detected value replaced and each replacement restored. None overlap. */
+    static String rebuild(final String text, final List<Span> spans, final List<Restorer.Match> restored, final int cut) {
+        if (restored.isEmpty()) {
+            return rebuild(text, spans, cut);
+        }
+        final List<Object[]> edits = new ArrayList<>();
+        spans.forEach(span -> edits.add(new Object[]{span.getCharacterStart(), span.getCharacterEnd(), span.getReplacement()}));
+        restored.forEach(match -> edits.add(new Object[]{match.start(), match.end(), match.original()}));
+        edits.sort(Comparator.comparingInt(edit -> (Integer) edit[0]));
+        final StringBuilder sb = new StringBuilder();
+        int position = 0;
+        for (final Object[] edit : edits) {
+            final int start = (Integer) edit[0];
+            if (start < position) {
+                continue;
+            }
+            sb.append(text, position, start).append((String) edit[2]);
+            position = (Integer) edit[1];
+        }
+        sb.append(text, Math.min(position, cut), cut);
+        return sb.toString();
     }
 
     /** The text up to {@code cut} with each value replaced. */

@@ -23,7 +23,7 @@ import java.util.function.UnaryOperator;
 public final class Routes {
 
     public record Resolved(String policy, String context, ProxyProperties.Outbound outbound,
-                           ProxyProperties.Mode media, ProxyProperties.Mode unsupportedEndpoints) {
+                           ProxyProperties.Mode media, ProxyProperties.Mode unsupportedEndpoints, boolean restore) {
     }
 
     private Routes() {
@@ -32,7 +32,7 @@ public final class Routes {
     /**
      * The first route whose every set condition matches, else the defaults. A route without a policy or context
      * uses the default's; a route without outbound settings does not scan responses; a route without a media or
-     * unsupported-endpoints setting uses the default's.
+     * unsupported-endpoints setting uses the default's, and so does one without a restore setting.
      */
     public static Resolved resolve(final ProxyProperties properties, final String path, final String model,
                                    final UnaryOperator<String> header) {
@@ -66,10 +66,11 @@ public final class Routes {
                     route.context() == null ? defaults.context() : route.context(),
                     route.outbound() == null ? ProxyProperties.Outbound.DISABLED : route.outbound(),
                     route.media() == null ? defaults.media() : route.media(),
-                    route.unsupportedEndpoints() == null ? defaults.unsupportedEndpoints() : route.unsupportedEndpoints());
+                    route.unsupportedEndpoints() == null ? defaults.unsupportedEndpoints() : route.unsupportedEndpoints(),
+                    route.restore() == null ? defaults.restore() : route.restore());
         }
         return new Resolved(defaults.policy(), defaults.context(), defaults.outbound(), defaults.media(),
-                defaults.unsupportedEndpoints());
+                defaults.unsupportedEndpoints(), defaults.restore());
     }
 
 }

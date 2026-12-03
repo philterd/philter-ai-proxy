@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [1.1.0] - Unreleased
 
+- Restoring values in responses (#21): with `restore: true` on a route or in `proxy.defaults`, the request's `CRYPTO_REPLACE` and `FPE_ENCRYPT_REPLACE` values are put back in the response, buffered or streamed, after any response scanning. Only the replacements made in the same request are restored, from memory, so nothing is decrypted. The outcome is in the `X-Philter-Restored` header, the audit log, and the `philter_proxy_restorations_total` metric. A response the proxy cannot read is returned unrestored. Off by default.
+- Built against Phileas 4.6.0-SNAPSHOT, for `Span.getStrategy()`, and `phileas-pheye-onnx` 4.6.0-SNAPSHOT, now a module of Phileas. To be moved to the release (#52).
+
 ## [1.0.0] - 2026-11-02
 
 A rewrite in Java that redacts in-process with Phileas, with no Philter backend. 1.0 does not read 0.x configuration files.

@@ -113,7 +113,7 @@ No. Those belong to an AI gateway, which the proxy is designed to run alongside.
 
 ### Can the proxy restore the original values in a response?
 
-No. A response comes back with the replacements in it. Re-identification of values encrypted with `CRYPTO_REPLACE` is tracked in [#21](https://github.com/philterd/philter-ai-proxy/issues/21).
+When the route sets `restore: true` and the policy encrypts values with `CRYPTO_REPLACE` or `FPE_ENCRYPT_REPLACE`, the proxy puts the request's own values back where the model repeats their replacements. A replacement the model altered is not restored, and values made by other strategies are not either. See [Restoring values in responses](policies.md#restoring-values-in-responses).
 
 ### Is the proxy open source?
 

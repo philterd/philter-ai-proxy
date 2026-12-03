@@ -53,6 +53,13 @@ public final class StubProvider implements AutoCloseable {
     public volatile boolean gzip;
     /** Adds a data line to the stream that is not JSON. */
     public volatile boolean junkEvent;
+    /** Replies with the last message's content as it arrived, followed by {@link #echoSuffix}, as a model repeating it. */
+    public volatile boolean echo;
+    public volatile String echoSuffix = "";
+    /** With {@link #echo}, also makes a tool call whose arguments carry the content. */
+    public volatile boolean echoArguments;
+    /** Sends an {@code X-Philter-Restored} header of its own. */
+    public volatile String restoredHeader;
 
     private final HttpServer server;
 
@@ -78,6 +85,10 @@ public final class StubProvider implements AutoCloseable {
         contentParts = false;
         gzip = false;
         junkEvent = false;
+        echo = false;
+        echoSuffix = "";
+        echoArguments = false;
+        restoredHeader = null;
     }
 
     private void handle(final HttpExchange exchange) throws IOException {
@@ -86,6 +97,16 @@ public final class StubProvider implements AutoCloseable {
         final JsonObject body = JsonParser.parseString(raw).getAsJsonObject();
         lastBody.set(body);
         lastHeaders.set(exchange.getRequestHeaders());
+        if (echo) {
+            final JsonArray messages = body.getAsJsonArray("messages");
+            final String content = messages.get(messages.size() - 1).getAsJsonObject().get("content").getAsString();
+            reply = content + echoSuffix;
+            if (echoArguments) {
+                final JsonObject arguments = new JsonObject();
+                arguments.addProperty("value", content);
+                toolArguments = arguments.toString();
+            }
+        }
         if (status != 200) {
             final byte[] out = "{\"error\":{\"message\":\"stub error\"}}".getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().set("Content-Type", "application/json");
@@ -96,6 +117,9 @@ public final class StubProvider implements AutoCloseable {
         }
         if (gzip) {
             exchange.getResponseHeaders().set("Content-Encoding", "gzip");
+        }
+        if (restoredHeader != null) {
+            exchange.getResponseHeaders().set("X-Philter-Restored", restoredHeader);
         }
         if (body.has("stream") && body.get("stream").getAsBoolean()) {
             exchange.getResponseHeaders().set("Content-Type", "text/event-stream");

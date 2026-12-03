@@ -213,8 +213,11 @@ public record ProxyProperties(
      * @param media Whether a request carrying images, audio, video, or files is refused (the default) or forwarded.
      * @param unsupportedEndpoints Whether a request the proxy cannot redact, or whose response it cannot scan when
      *                             scanning is on, is refused (the default) or forwarded.
+     * @param restore Whether the request's {@code CRYPTO_REPLACE} and {@code FPE_ENCRYPT_REPLACE} replacements are
+     *                put back in the response. Off by default.
      */
-    public record Defaults(String policy, String context, Outbound outbound, Mode media, Mode unsupportedEndpoints) {
+    public record Defaults(String policy, String context, Outbound outbound, Mode media, Mode unsupportedEndpoints,
+                           boolean restore) {
         @org.springframework.boot.context.properties.bind.ConstructorBinding
         public Defaults {
             policy = blank(policy) ? "default" : policy.strip();
@@ -224,21 +227,32 @@ public record ProxyProperties(
             unsupportedEndpoints = unsupportedEndpoints == null ? Mode.REJECT : unsupportedEndpoints;
         }
 
+        public Defaults(final String policy, final String context, final Outbound outbound, final Mode media,
+                        final Mode unsupportedEndpoints) {
+            this(policy, context, outbound, media, unsupportedEndpoints, false);
+        }
+
         public Defaults(final String policy, final String context, final Outbound outbound) {
             this(policy, context, outbound, null, null);
         }
     }
 
     /**
-     * The first route whose every set condition matches applies. A route with no policy, context, media, or
-     * unsupported-endpoints setting uses the default's.
+     * The first route whose every set condition matches applies. A route with no policy, context, media,
+     * unsupported-endpoints, or restore setting uses the default's.
      */
-    public record Route(Match match, String policy, String context, Outbound outbound, Mode media, Mode unsupportedEndpoints) {
+    public record Route(Match match, String policy, String context, Outbound outbound, Mode media, Mode unsupportedEndpoints,
+                        Boolean restore) {
         @org.springframework.boot.context.properties.bind.ConstructorBinding
         public Route {
             match = match == null ? new Match(null, null, null, null) : match;
             policy = blank(policy) ? null : policy.strip();
             context = blank(context) ? null : context.strip();
+        }
+
+        public Route(final Match match, final String policy, final String context, final Outbound outbound,
+                     final Mode media, final Mode unsupportedEndpoints) {
+            this(match, policy, context, outbound, media, unsupportedEndpoints, null);
         }
 
         public Route(final Match match, final String policy, final String context, final Outbound outbound) {

@@ -21,6 +21,7 @@ scrape_configs:
 | `philter_proxy_entities_redacted_total` | counter | `entity_type`, `provider` | Values found in requests, by filter type (for example `ssn`, `email-address`, `name`). |
 | `philter_proxy_upstream_errors_total` | counter | `provider`, `status` | Provider responses with status 400 or above, and providers that could not be reached (`502`). |
 | `philter_proxy_redaction_errors_total` | counter | `provider` | Requests refused, or streams ended, because redaction or scanning failed. |
+| `philter_proxy_restorations_total` | counter | `provider`, `outcome` | Responses to requests with values to restore, by outcome: `all`, `partial`, `none`, or `skipped`. See [Restoring values in responses](policies.md#restoring-values-in-responses). |
 | `philter_proxy_concurrency_shed_total` | counter | | Requests refused at `proxy.limits.max-concurrent-requests`. |
 | `philter_proxy_active_requests` | gauge | | Requests in flight. |
 | `philter_proxy_concurrency_limit` | gauge | | The configured concurrency limit; `0` is no limit. |
@@ -61,6 +62,7 @@ The database copy is kept until `proxy.audit.retention-days` removes it (off by 
 | `http_status` | The status returned to the client. |
 | `fields_redacted`, `entity_count`, `entity_types` | How many text fields had values replaced, and how many values of each type were found in the request. |
 | `outbound_action`, `outbound_entity_count`, `outbound_entity_types` | With response scanning: the action, and what was found in the response. |
+| `restore_outcome`, `restore_replacements`, `restorations` | When the request had values to restore: the outcome (as `X-Philter-Restored` gives it), how many distinct replacements could be restored, and how many times one was. Never the values. |
 | `redact_latency_ms`, `duration_ms` | Time spent redacting the request, and handling it in all. |
 | `streamed` | Whether the response was a stream. |
 | `error_type`, `error_code` | For a refused or failed request, the error the client received. |

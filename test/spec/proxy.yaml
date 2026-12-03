@@ -1,0 +1,34 @@
+# The proxy's settings for the spec check: OpenAI and Anthropic point at Steady, each serving the provider's spec.
+# run.sh sets the environment variables.
+server:
+  port: ${PROXY_PORT}
+management:
+  server:
+    port: ${MANAGEMENT_PORT}
+proxy:
+  storage:
+    sqlite-path: ${SPEC_DATABASE}
+  security:
+    # Test values only.
+    encryption-key: 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff
+    bootstrap-api-key: spec-check-bootstrap-key-0123456789abcdef0123
+  models:
+    directory: ${SPEC_MODELS}
+  providers:
+    openai:
+      target: http://127.0.0.1:${OPENAI_PORT}
+    anthropic:
+      target: http://127.0.0.1:${ANTHROPIC_PORT}
+  defaults:
+    # Created by requests.py. Pattern filters only, since no model is installed here.
+    policy: patterns
+    # Responses are scanned, so the proxy also reads every response the spec allows.
+    outbound:
+      enabled: true
+      action: redact
+  routes:
+    - match:
+        header: x-restore
+        value: "on"
+      policy: encrypt
+      restore: true

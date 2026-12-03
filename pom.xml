@@ -29,8 +29,8 @@
         <java.version>25</java.version>
         <maven.compiler.release>25</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-        <phileas.version>4.5.0</phileas.version>
-        <phileas-pheye-onnx.version>1.1.0</phileas-pheye-onnx.version>
+        <phileas.version>4.6.0-SNAPSHOT</phileas.version>
+        <phileas-pheye-onnx.version>4.6.0-SNAPSHOT</phileas-pheye-onnx.version>
         <sqlite-jdbc.version>3.53.4.0</sqlite-jdbc.version>
         <jacoco.version>0.8.14</jacoco.version>
         <awssdk.version>2.57.8</awssdk.version>
@@ -41,6 +41,22 @@
         <!-- The build fails when line coverage drops below this. -->
         <coverage.minimum>0.75</coverage.minimum>
     </properties>
+
+    <!-- Resolves Phileas SNAPSHOT dependencies from the Central Portal snapshot repository, where Phileas
+         publishes them. Remove with the move to a Phileas release (#52). -->
+    <repositories>
+        <repository>
+            <id>central-snapshots</id>
+            <name>Central Portal Snapshots</name>
+            <url>https://central.sonatype.com/repository/maven-snapshots/</url>
+            <releases>
+                <enabled>false</enabled>
+            </releases>
+            <snapshots>
+                <enabled>true</enabled>
+            </snapshots>
+        </repository>
+    </repositories>
 
     <dependencyManagement>
         <dependencies>
