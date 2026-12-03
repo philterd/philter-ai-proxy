@@ -14,6 +14,7 @@ nav:
   - Home: index.md
   - Installation: installation.md
   - Usage: usage.md
+  - Using with AI Apps and Coding Tools: apps.md
   - Authentication: authentication.md
   - Policies: policies.md
   - API Reference: api.md

@@ -1,6 +1,6 @@
 # Usage
 
-Send requests to the proxy exactly as you would to the provider, with the proxy's address in place of the provider's and your proxy key in the `x-philter-proxy-key` header. See [Authentication](authentication.md) for how proxy keys and provider credentials work. The provider's own credential travels as usual and is forwarded; the proxy key is not. Streaming (`"stream": true`) and non-streaming requests are supported.
+Send requests to the proxy exactly as you would to the provider, with the proxy's address in place of the provider's and your proxy key in the `x-philter-proxy-key` header. See [Authentication](authentication.md) for how proxy keys and provider credentials work. To use the proxy from Claude Desktop, Claude Code, or Codex, see [Using with AI Apps and Coding Tools](apps.md). The provider's own credential travels as usual and is forwarded; the proxy key is not. Streaming (`"stream": true`) and non-streaming requests are supported.
 
 The examples use the self-signed certificate the Docker image serves by default, so `curl` passes `-k`. `$PROXY_KEY` is a key with the `proxy` role; see [Create a key for your application](installation.md#create-a-key-for-your-application).
 
