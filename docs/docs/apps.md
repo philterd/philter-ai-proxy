@@ -32,6 +32,8 @@ Claude Desktop sends model requests to a gateway when it runs in third-party mod
 | `inferenceGatewayAuthScheme` | `x-api-key`, so the key is sent in the `x-api-key` header, which the proxy forwards to Anthropic |
 | `inferenceCustomHeaders` | `{"x-philter-proxy-key": "<proxy key>"}` |
 
+Anthropic describes `inferenceCustomHeaders` as meant for routing headers, not credentials. Desktop sends only one credential of its own, the Anthropic API key, so the proxy key has to go there; scope it to Anthropic.
+
 The app opens in third-party mode unless the user chooses to sign in to Claude.ai at the login screen; set `deploymentMode` to `3p` to remove that choice. Desktop trusts the operating system's certificate store, so install the proxy's CA there.
 
 See Anthropic's [configuration](https://claude.com/docs/third-party/claude-desktop/configuration), [gateway](https://claude.com/docs/third-party/claude-desktop/gateway), and [MDM](https://claude.com/docs/third-party/claude-desktop/mdm) pages.
