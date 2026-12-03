@@ -49,6 +49,8 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -66,6 +68,11 @@ class ProvidersIntegrationTest {
     static final String PATTERNS = """
             {"identifiers":{"ssn":{"ssnFilterStrategies":[{"strategy":"REDACT"}]},
              "emailAddress":{"emailAddressFilterStrategies":[{"strategy":"REDACT"}]}}}""";
+    static final String CRYPTO = """
+            {"crypto":{"key":"9EE7A356FDFE43F069500B0086758346E66D8583E0CE1CFCA04E50F67ECCE5D1","iv":"B674D3B8F1C025AEFF8F6D5FA1AEAD3A"},
+             "identifiers":{"ssn":{"ssnFilterStrategies":[{"strategy":"CRYPTO_REPLACE"}]},
+             "emailAddress":{"emailAddressFilterStrategies":[{"strategy":"CRYPTO_REPLACE"}]}}}""";
+    static final Pattern CIPHERTEXT = Pattern.compile("\\{\\{[A-Za-z0-9+/]+={0,2}}}");
 
     static final ScriptedProvider STUB;
     static final Path DATA;
@@ -126,6 +133,10 @@ class ProvidersIntegrationTest {
         registry.add("proxy.routes[6].match.header", () -> "x-policy");
         registry.add("proxy.routes[6].match.value", () -> "missing");
         registry.add("proxy.routes[6].policy", () -> "no-such-policy");
+        registry.add("proxy.routes[7].match.header", () -> "x-restore");
+        registry.add("proxy.routes[7].match.value", () -> "on");
+        registry.add("proxy.routes[7].policy", () -> "crypto");
+        registry.add("proxy.routes[7].restore", () -> "true");
     }
 
     @TestConfiguration
@@ -174,6 +185,9 @@ class ProvidersIntegrationTest {
         STUB.reset();
         if (policies.find("patterns").isEmpty()) {
             policies.create("patterns", PATTERNS, "", "");
+        }
+        if (policies.find("crypto").isEmpty()) {
+            policies.create("crypto", CRYPTO, "", "");
         }
         key = keys.create("t", new KeyScopes(Set.of(KeyScopes.Role.proxy), List.of(), List.of(), List.of(), null)).secret();
     }
@@ -419,6 +433,141 @@ class ProvidersIntegrationTest {
         final String blocked = text(post("/v1/messages", "{\"model\":\"m\",\"max_tokens\":1,\"stream\":true,\"messages\":[]}", "x-out", "block"));
         assertFalse(blocked.contains("123-"), blocked);
         assertTrue(blocked.contains("event: error") && blocked.contains("outbound_blocked"), blocked);
+    }
+
+    // ---- restoration
+
+    /** The ciphertexts in a forwarded text, in order. */
+    static List<String> ciphertexts(final String s) {
+        final List<String> out = new ArrayList<>();
+        final Matcher m = CIPHERTEXT.matcher(s);
+        while (m.find()) {
+            out.add(m.group());
+        }
+        return out;
+    }
+
+    @Test
+    void restoresValuesFromEveryTurnOfAConversation() throws Exception {
+        // The model answers from the whole conversation: it repeats the first turn and the latest one.
+        STUB.replyFrom("application/json", body -> {
+            final JsonArray messages = body.getAsJsonArray("messages");
+            final String answer = messages.get(0).getAsJsonObject().get("content").getAsString() + " "
+                    + messages.get(2).getAsJsonObject().get("content").getAsString();
+            final JsonObject message = new JsonObject();
+            message.addProperty("role", "assistant");
+            message.addProperty("content", answer);
+            final JsonObject choice = new JsonObject();
+            choice.addProperty("index", 0);
+            choice.add("message", message);
+            choice.addProperty("finish_reason", "stop");
+            final JsonArray choices = new JsonArray();
+            choices.add(choice);
+            final JsonObject reply = new JsonObject();
+            reply.addProperty("id", "c");
+            reply.addProperty("object", "chat.completion");
+            reply.add("choices", choices);
+            return List.of(reply.toString());
+        });
+        final JsonArray messages = new JsonArray();
+        for (final String[] turn : new String[][]{
+                {"user", "My SSN is " + SSN + "."},
+                {"assistant", "Noted: " + SSN + "."},
+                {"user", "My email is " + EMAIL + "."}}) {
+            final JsonObject m = new JsonObject();
+            m.addProperty("role", turn[0]);
+            m.addProperty("content", turn[1]);
+            messages.add(m);
+        }
+        final JsonObject request = new JsonObject();
+        request.addProperty("model", "gpt-4o");
+        request.add("messages", messages);
+
+        final HttpResponse<byte[]> response = post("/v1/chat/completions", request.toString(), "x-restore", "on");
+        assertEquals(200, response.statusCode());
+        // Every turn, the client's own plaintext history included, went to the provider encrypted.
+        assertNoOriginals(sent());
+        assertEquals(3, ciphertexts(sent()).size(), sent());
+        final String answer = json(text(response)).getAsJsonArray("choices").get(0).getAsJsonObject()
+                .getAsJsonObject("message").get("content").getAsString();
+        assertEquals("My SSN is " + SSN + ". My email is " + EMAIL + ".", answer);
+        assertEquals("all", response.headers().firstValue("X-Philter-Restored").orElse(null));
+    }
+
+    @Test
+    void restoresAnAnthropicStream() throws Exception {
+        // The model repeats the prompt in small text deltas and passes the email to a tool, split across
+        // input_json_delta events. Each ciphertext is longer than the 12-character holdback.
+        STUB.replyFrom("text/event-stream", body -> {
+            final String prompt = body.getAsJsonArray("messages").get(0).getAsJsonObject().get("content").getAsString();
+            final List<String> events = new ArrayList<>();
+            events.add("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"content\":[]}}");
+            events.add("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}");
+            for (int i = 0; i < prompt.length(); i += 5) {
+                final JsonObject delta = new JsonObject();
+                delta.addProperty("type", "text_delta");
+                delta.addProperty("text", prompt.substring(i, Math.min(prompt.length(), i + 5)));
+                events.add(blockDelta(0, delta));
+            }
+            events.add("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}");
+            events.add("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"f\",\"input\":{}}}");
+            final JsonObject input = new JsonObject();
+            input.addProperty("email", ciphertexts(prompt).get(1));
+            final String arguments = input.toString();
+            for (int i = 0; i < arguments.length(); i += 4) {
+                final JsonObject delta = new JsonObject();
+                delta.addProperty("type", "input_json_delta");
+                delta.addProperty("partial_json", arguments.substring(i, Math.min(arguments.length(), i + 4)));
+                events.add(blockDelta(1, delta));
+            }
+            events.add("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}");
+            events.add("event: message_stop\ndata: {\"type\":\"message_stop\"}");
+            return sse(events.toArray(String[]::new));
+        });
+        final String prompt = "My SSN is " + SSN + " and my email is " + EMAIL + ".";
+        final JsonObject message = new JsonObject();
+        message.addProperty("role", "user");
+        message.addProperty("content", prompt);
+        final JsonArray messages = new JsonArray();
+        messages.add(message);
+        final JsonObject request = new JsonObject();
+        request.addProperty("model", "m");
+        request.addProperty("max_tokens", 50);
+        request.addProperty("stream", true);
+        request.add("messages", messages);
+
+        final HttpResponse<byte[]> response = post("/v1/messages", request.toString(), "x-restore", "on");
+        assertEquals(200, response.statusCode());
+        assertNoOriginals(sent());
+        final String body = text(response);
+        assertFalse(body.contains("{{"), body);
+        final StringBuilder textOut = new StringBuilder();
+        final StringBuilder jsonOut = new StringBuilder();
+        for (final String line : body.split("\n")) {
+            if (line.startsWith("data: ") && line.contains("content_block_delta")) {
+                final JsonObject delta = json(line.substring(6)).getAsJsonObject("delta");
+                if (delta.has("text")) {
+                    textOut.append(delta.get("text").getAsString());
+                }
+                if (delta.has("partial_json")) {
+                    jsonOut.append(delta.get("partial_json").getAsString());
+                }
+            }
+        }
+        assertEquals(prompt, textOut.toString());
+        assertEquals(EMAIL, json(jsonOut.toString()).get("email").getAsString());
+        assertTrue(body.contains("event: content_block_delta\n"), "events keep their event lines");
+        assertTrue(body.contains("message_stop"));
+        // A stream's headers go out before its text is seen.
+        assertTrue(response.headers().firstValue("X-Philter-Restored").isEmpty());
+    }
+
+    static String blockDelta(final int index, final JsonObject delta) {
+        final JsonObject event = new JsonObject();
+        event.addProperty("type", "content_block_delta");
+        event.addProperty("index", index);
+        event.add("delta", delta);
+        return "event: content_block_delta\ndata: " + event;
     }
 
     // ---- media

@@ -27,6 +27,7 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Function;
 
 /**
  * A provider for tests that records each request and answers with whatever the test scripted: a content type and
@@ -45,6 +46,7 @@ public final class ScriptedProvider implements AutoCloseable {
     private volatile boolean abort;
     private volatile String contentType = "application/json";
     private volatile List<byte[]> chunks = List.of("{}".getBytes(StandardCharsets.UTF_8));
+    private volatile Function<JsonObject, List<String>> responder;
 
     private final HttpServer server;
 
@@ -68,6 +70,7 @@ public final class ScriptedProvider implements AutoCloseable {
         requests = 0;
         status = 200;
         abort = false;
+        responder = null;
         reply("application/json", "{}");
     }
 
@@ -87,11 +90,22 @@ public final class ScriptedProvider implements AutoCloseable {
     public void reply(final String type, final List<byte[]> parts) {
         this.contentType = type;
         this.chunks = new ArrayList<>(parts);
+        this.responder = null;
     }
 
     /** Text chunks, each sent and flushed on its own. */
     public void replyChunks(final String type, final List<String> parts) {
         reply(type, parts.stream().map(p -> p.getBytes(StandardCharsets.UTF_8)).toList());
+    }
+
+    /**
+     * Text chunks built from each request's JSON body, for replies that must repeat what the request carried. The
+     * body is null when the request has none. If building the reply throws, the provider answers 500 with the
+     * exception as its body.
+     */
+    public void replyFrom(final String type, final Function<JsonObject, List<String>> responder) {
+        this.contentType = type;
+        this.responder = responder;
     }
 
     private void handle(final HttpExchange exchange) throws IOException {
@@ -101,6 +115,21 @@ public final class ScriptedProvider implements AutoCloseable {
         lastQuery = exchange.getRequestURI().getRawQuery();
         lastHeaders = exchange.getRequestHeaders();
         lastRaw = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+        final Function<JsonObject, List<String>> respond = responder;
+        final List<byte[]> chunks;
+        try {
+            chunks = respond == null ? this.chunks
+                    : respond.apply(lastBody()).stream().map(p -> p.getBytes(StandardCharsets.UTF_8)).toList();
+        } catch (final RuntimeException e) {
+            // HttpServer drops the connection on an exception, hiding its cause; answer with it instead.
+            final byte[] message = ("ScriptedProvider could not build the reply: " + e).getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "text/plain");
+            exchange.sendResponseHeaders(500, message.length);
+            try (OutputStream out = exchange.getResponseBody()) {
+                out.write(message);
+            }
+            return;
+        }
         exchange.getResponseHeaders().set("Content-Type", contentType);
         exchange.sendResponseHeaders(status, 0);
         if (abort) {
